@@ -144,6 +144,24 @@ class AlignTests(unittest.TestCase):
         self.assertEqual(starts, sorted(starts))
 
 
+class JoinWarningTests(unittest.TestCase):
+    def test_extra_and_missing_words_at_a_cut(self) -> None:
+        for asr, caption, expected in (
+            ("three extra words", "", [4000]),
+            ("", "three extra words", [4000]),
+            ("one", "", []),
+            ("three extra words", "Three extra words.", []),
+        ):
+            with self.subTest(asr=asr, caption=caption):
+                pieces = [Segment(0, 4000, f"start here {asr}"), Segment(4000, 8000, "then finish")]
+                tokens = f"start here {caption} then finish".split()
+                track = [TimedWord(i * 1000, (i + 1) * 1000, token) for i, token in enumerate(tokens)]
+                warnings = []
+                timed = align.align(pieces, track, join_warnings=warnings)
+                self.assertEqual(warnings, expected)
+                self.assertEqual([w.text for w in timed], f"start here {asr} then finish".split())
+
+
 class CueTests(unittest.TestCase):
     def test_long_runs_and_pauses_split_cues(self) -> None:
         words = [TimedWord(i * 300, i * 300 + 250, "word") for i in range(40)]
