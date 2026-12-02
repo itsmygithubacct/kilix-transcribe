@@ -111,6 +111,16 @@ class Fetcher:
                 hits.append(SearchHit(*parts))
         return hits
 
+    def description(self, video_id: str, directory: Path) -> str:
+        """The video's description, saved as description.txt and reused."""
+        saved = directory / "description.txt"
+        if not saved.is_file():
+            result = self._call(["--skip-download", "--print", "description", watch_url(video_id)],
+                                "download the description")
+            saved.write_text(result.stdout, encoding="utf-8")
+            saved.chmod(0o600)
+        return saved.read_text(encoding="utf-8")
+
     def fetch(self, video_id: str, directory: Path) -> Fetched:
         url = watch_url(video_id)
         template = str(directory / "audio.%(ext)s")
