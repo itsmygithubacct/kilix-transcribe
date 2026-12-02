@@ -111,3 +111,9 @@ finished command, run on the same three videos with `--score`, measured 0.59%,
 | 1 | download, ffmpeg or MiniMax failure after retries |
 | 2 | bad video id, or the key or data directory is missing or too open |
 | 69 | MiniMax refused the request (plan, balance or key); finished pieces are kept |
+
+With automatic captions, a warning on stderr identifies piece joins where
+the tracks disagree by three or more consecutive words. The corresponding cut
+times in milliseconds appear in `result.json` as `review_joins_ms`. Listen at
+those times to check the wording. Both tracks can make mistakes. The warning
+leaves the selected engine's transcript intact.

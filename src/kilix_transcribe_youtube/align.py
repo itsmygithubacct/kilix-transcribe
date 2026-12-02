@@ -46,7 +46,8 @@ def _by_length(segment: Segment) -> list[TimedWord]:
     return out
 
 
-def align(segments: Sequence[Segment], captions: Sequence[TimedWord] = ()) -> list[TimedWord]:
+def align(segments: Sequence[Segment], captions: Sequence[TimedWord] = (), *,
+          join_warnings: list[int] | None = None) -> list[TimedWord]:
     flat: list[tuple[str, Segment]] = [(word, seg) for seg in segments for word in seg.text.split()]
     if not flat:
         return []
@@ -65,6 +66,25 @@ def align(segments: Sequence[Segment], captions: Sequence[TimedWord] = ()) -> li
             seg, cap = flat[i][1], captions[j]
             if seg.start_ms - ANCHOR_SLACK_MS <= cap.start_ms <= seg.end_ms + ANCHOR_SLACK_MS:
                 anchors[i] = cap
+
+    if join_warnings is not None:
+        # With word-timed captions the service supplies one segment per piece.
+        # Compare the unmatched words between nearby anchors on either side
+        # of each cut. Either track can contain the extra words.
+        boundary = 0
+        for left_piece, right_piece in zip(segments, segments[1:]):
+            boundary += len(left_piece.text.split())
+            cut = right_piece.start_ms
+            for tag, a, b, c, d in matcher.get_opcodes():
+                if tag == "equal" or max(b - a, d - c) < 3:
+                    continue
+                if a > boundary + 3 or b < boundary - 3:
+                    continue
+                if a - 1 not in anchors or b not in anchors:
+                    continue
+                if anchors[a - 1].end_ms <= cut + 5000 and anchors[b].start_ms >= cut - 5000:
+                    join_warnings.append(cut)
+                    break
 
     timed: list[TimedWord | None] = [None] * len(flat)
     for i, cap in anchors.items():

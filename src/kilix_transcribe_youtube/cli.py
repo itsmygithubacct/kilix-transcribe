@@ -68,7 +68,10 @@ def _transcribe(argv: list[str], fetcher_factory, transport, environ) -> int:
     work = paths.private_directory(run / "minimax")
     segments = minimax.transcribe(key, fetched.audio, work, segment_times=not caption_words,
                                   transport=transport, progress=_stderr)
-    words = align.align(segments, caption_words)
+    join_warnings: list[int] = []
+    words = align.align(segments, caption_words, join_warnings=join_warnings)
+    for cut in join_warnings:
+        _stderr(f"review piece join at {cut / 1000:.1f}s: transcript and auto captions disagree")
     result = cues.transcript(words)
     rendered = render_transcript(result, args.format)
 
@@ -76,6 +79,8 @@ def _transcribe(argv: list[str], fetcher_factory, transport, environ) -> int:
     record = {"schema": SCHEMA, "video_id": vid, "engine": ENGINE_ID, "model": MODEL_ID,
               "timing": "youtube-auto-captions" if caption_words else "segment-spread",
               "words": len(words), "cues": len(result.segments)}
+    if join_warnings:
+        record["review_joins_ms"] = join_warnings
     if args.score:
         if fetched.uploader_captions:
             for label, normalized in (("normalized", True), ("raw", False)):
