@@ -16,7 +16,8 @@ import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from kilix_transcribe_youtube import align, captions, cli, cues, fetch, minimax, paths, score
+from kilix_transcribe_youtube import (align, captions, cli, cues, fetch, glossary, local_whisper,
+                                      minimax, paths, score)
 from kilix_transcribe_youtube.captions import TimedWord
 from kilix_transcribe_youtube.minimax import Segment
 from kilix_transcribe_youtube.video import VideoError, video_id
@@ -39,6 +40,13 @@ AUTO_TRACK = json3([
 UPLOADER_TRACK = json3([
     {"tStartMs": 0, "dDurationMs": 5000, "segs": [{"utf8": "Okay, so Qwen models are here."}]},
 ])
+
+
+DESCRIPTION = """Qwen Models Are Here For Everyone
+In this episode we test Qwen3 with OpenBMB and talk to Randall Balestriero.
+THE FULL STORY IN ONE VIDEO
+Follow us: https://x.com/example #QwenModels @someone
+"""
 
 
 class TempHome(unittest.TestCase):
@@ -308,10 +316,13 @@ class FetchTests(TempHome):
             calls.append(command)
             out = Path(command[command.index("-o") + 1]).parent if "-o" in command else None
             kind = ("auto" if "--write-auto-subs" in command else
-                    "subs" if "--write-subs" in command else "audio")
+                    "subs" if "--write-subs" in command else
+                    "description" if "--print" in command else "audio")
             if failures.get(kind):
                 failures[kind] -= 1
                 return subprocess.CompletedProcess(command, 1, "", "ERROR: HTTP Error 429: Too Many Requests")
+            if kind == "description":
+                return subprocess.CompletedProcess(command, 0, DESCRIPTION, "")
             if kind == "subs":
                 (out / "audio.en-US.json3").write_text(UPLOADER_TRACK)
             elif kind == "auto":
@@ -476,6 +487,238 @@ class EndToEndTests(TempHome):
         self.assertEqual(code, cli.EXIT_UNAVAILABLE)
         self.assertIn("a rerun resumes", err)
         self.assertNotIn(KEY, out + err)
+
+
+SMALL_MODEL_BYTES = b"fixture model bytes"
+SMALL_MODEL = local_whisper.Model(
+    model_id="large-v3-q5_0", filename="ggml-large-v3-q5_0.bin", url="https://example.invalid/m.bin",
+    size=len(SMALL_MODEL_BYTES),
+    sha256="4f8e5c2a1f0c3bd0c4b4ff0d2f6cd9e0d1d4cd8ba0f53bb5a5c25f1b5b9f3c11", licence="MIT",
+    licensor="fixture")
+
+
+def small_model() -> local_whisper.Model:
+    import hashlib
+    from dataclasses import replace
+    return replace(SMALL_MODEL, sha256=hashlib.sha256(SMALL_MODEL_BYTES).hexdigest())
+
+
+WHISPER_JSON = json.dumps({"transcription": [
+    {"offsets": {"from": 0, "to": 2500}, "text": " Okay, so Qwen"},
+    {"offsets": {"from": 2500, "to": 5000}, "text": " models are here."},
+    {"offsets": {"from": 5000, "to": 5200}, "text": "   "},
+]})
+
+
+class FakeLocalTools:
+    """ffmpeg and whisper-cli: record each command, write what they would."""
+
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+
+    def __call__(self, command: list[str]) -> subprocess.CompletedProcess:
+        self.commands.append(command)
+        if command[0] == "ffmpeg":
+            Path(command[-1]).write_bytes(b"RIFF")
+        else:
+            Path(command[command.index("-of") + 1] + ".json").write_text(WHISPER_JSON)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+
+class LocalWhisperTests(TempHome):
+    def test_the_pinned_model_is_large_v3_q5_0_from_its_source(self) -> None:
+        model = local_whisper.LARGE_V3_Q5_0
+        self.assertEqual(model.sha256, "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1")
+        self.assertEqual(model.size, 1081140203)
+        self.assertEqual(model.url, "https://huggingface.co/ggerganov/whisper.cpp/resolve/"
+                                    "5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-q5_0.bin")
+        self.assertEqual(local_whisper.ENGINE_REVISION, "371b5a7561823ab2bb32142d2751e35e7534727b")
+
+    def test_the_command_turns_off_carried_context(self) -> None:
+        command = local_whisper.command("whisper-cli", Path("/m.bin"), Path("/a.wav"), Path("/o"), 6)
+        self.assertEqual(command[command.index("-mc") + 1], "0")
+        self.assertEqual(command[command.index("-l") + 1], "en")
+        self.assertEqual(command[command.index("-t") + 1], "6")
+        self.assertIn("-oj", command)
+        self.assertIn("-ng", command)
+
+    def test_a_missing_model_needs_consent_and_downloads_nothing(self) -> None:
+        downloads = []
+        with self.assertRaises(local_whisper.ModelNotAccepted) as caught:
+            local_whisper.ensure_model(self.root / "models", local_whisper.LARGE_V3_Q5_0, accept=False,
+                                       download=lambda url, dest: downloads.append(url))
+        message = str(caught.exception)
+        for shown in ("huggingface.co", "d75795ecff3f83b5", "1,081,140,203", "MIT", "--download-model"):
+            self.assertIn(shown, message)
+        self.assertEqual(downloads, [])
+        self.assertFalse((self.root / "models").exists())
+
+    def test_an_accepted_download_is_verified_installed_and_receipted_once(self) -> None:
+        model, downloads = small_model(), []
+
+        def download(url, destination):
+            downloads.append(url)
+            destination.write_bytes(SMALL_MODEL_BYTES)
+        models = self.root / "models"
+        path = local_whisper.ensure_model(models, model, accept=True, download=download,
+                                          clock=lambda: 0.0)
+        self.assertEqual(path.read_bytes(), SMALL_MODEL_BYTES)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(models.stat().st_mode), 0o700)
+        receipt = json.loads((models / f"{model.filename}.receipt.json").read_text())
+        self.assertEqual((receipt["sha256"], receipt["licence"], receipt["accepted_utc"]),
+                         (model.sha256, "MIT", "1970-01-01T00:00:00Z"))
+        local_whisper.ensure_model(models, model, accept=False, download=download)
+        self.assertEqual(downloads, [model.url])
+
+    def test_a_download_that_does_not_match_installs_nothing(self) -> None:
+        model = small_model()
+        models = self.root / "models"
+        with self.assertRaises(local_whisper.LocalWhisperError):
+            local_whisper.ensure_model(models, model, accept=True,
+                                       download=lambda url, dest: dest.write_bytes(b"x" * model.size))
+        self.assertEqual(list(models.iterdir()), [])
+
+    def test_a_changed_model_file_is_refused(self) -> None:
+        model = small_model()
+        models = self.root / "models"
+        models.mkdir(parents=True)
+        (models / model.filename).write_bytes(SMALL_MODEL_BYTES[::-1])
+        with self.assertRaises(local_whisper.LocalWhisperError):
+            local_whisper.ensure_model(models, model, accept=True, download=lambda u, d: self.fail())
+
+    def test_segments_come_from_the_json_offsets_and_are_reused(self) -> None:
+        tools, work = FakeLocalTools(), Path(self.tmp.name) / "local"
+        args = (Path("audio.webm"), work, Path("/m.bin"), small_model(), "whisper-cli")
+        segments = local_whisper.transcribe(*args, runner=tools)
+        self.assertEqual(segments, [Segment(0, 2500, "Okay, so Qwen"), Segment(2500, 5000, "models are here.")])
+        self.assertEqual([c[0] for c in tools.commands], ["ffmpeg", "whisper-cli"])
+        ffmpeg = tools.commands[0]
+        self.assertEqual(ffmpeg[ffmpeg.index("-ar") + 1], "16000")
+        self.assertEqual(local_whisper.transcribe(*args, runner=tools), segments)
+        self.assertEqual(len(tools.commands), 2)
+        # A result made with other settings is not reused.
+        settings = work / "large-v3-q5_0-mc0.settings.json"
+        settings.write_text(settings.read_text().replace('"max_context": 0', '"max_context": -1'))
+        local_whisper.transcribe(*args, runner=tools)
+        self.assertEqual([c[0] for c in tools.commands], ["ffmpeg", "whisper-cli", "whisper-cli"])
+
+
+class GlossaryTests(unittest.TestCase):
+    def test_terms_skip_links_tags_headings_and_sentence_starts(self) -> None:
+        terms = glossary.terms(DESCRIPTION)
+        for wanted in ("Qwen3", "OpenBMB", "Randall", "Balestriero", "STORY", "IN"):
+            self.assertIn(wanted, terms)
+        for unwanted in ("Qwen", "Models", "Everyone", "In", "THE", "Follow", "QwenModels", "someone",
+                         "example"):
+            self.assertNotIn(unwanted, terms)
+
+    def fix(self, text: str) -> tuple[str, list]:
+        words = [TimedWord(i * 100, i * 100 + 90, w) for i, w in enumerate(text.split())]
+        out, fixes = glossary.correct(words, glossary.terms(DESCRIPTION), DESCRIPTION)
+        return " ".join(w.text for w in out), fixes
+
+    def test_names_the_description_spells_are_corrected(self) -> None:
+        for heard, fixed in (
+            ("we used openbmb, then", "we used OpenBMB, then"),
+            ("we used Open BMB's model", "we used OpenBMB's model"),
+            ("as Randall Balestrieri said", "as Randall Balestriero said"),
+            ("try QWEN3 now", "try Qwen3 now"),
+        ):
+            with self.subTest(heard=heard):
+                self.assertEqual(self.fix(heard)[0], fixed)
+
+    def test_ordinary_words_are_left_alone(self) -> None:
+        for heard in ("it is in the full story", "It is in. There it is.", "the Stories go on",
+                      "Done. Balestrieri said so", "story full in the"):
+            with self.subTest(heard=heard):
+                self.assertEqual(self.fix(heard), (heard, []))
+
+    def test_a_correction_keeps_the_word_timing(self) -> None:
+        words = [TimedWord(1000, 1400, "Open"), TimedWord(1400, 1900, "BMB."), TimedWord(2000, 2100, "Yes")]
+        out, fixes = glossary.correct(words, ["OpenBMB"])
+        self.assertEqual(out[0], TimedWord(1000, 1900, "OpenBMB."))
+        self.assertEqual(fixes, [glossary.Correction(1000, "Open BMB.", "OpenBMB.")])
+
+
+class LocalEndToEndTests(TempHome):
+    def setUp(self) -> None:
+        super().setUp()
+        self.runner, self.calls = FetchTests.make_runner(self)
+        self.env["KILIX_WHISPER_CLI"] = "whisper-cli"
+        self.tools = FakeLocalTools()
+        for name, value in (("_run", self.tools), ("LARGE_V3_Q5_0", small_model())):
+            original = getattr(local_whisper, name)
+            setattr(local_whisper, name, value)
+            self.addCleanup(setattr, local_whisper, name, original)
+        self.downloads: list[str] = []
+
+    def download(self, url, destination):
+        self.downloads.append(url)
+        destination.write_bytes(SMALL_MODEL_BYTES)
+
+    def invoke(self, *argv: str, service=None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        factory = lambda cookies: fetch.Fetcher("yt-dlp", runner=self.runner, sleep=lambda s: None)
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(list(argv), fetcher_factory=factory, transport=service or FakeService([]),
+                            environ=self.env, download=self.download)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_without_consent_nothing_is_downloaded(self) -> None:
+        code, out, err = self.invoke(VID, "--engine", "whisper-large-v3-q5_0")
+        self.assertEqual(code, cli.EXIT_USAGE)
+        self.assertIn("--download-model", err)
+        self.assertEqual((self.downloads, self.calls, self.tools.commands), ([], [], []))
+
+    def test_the_local_engine_needs_no_key_and_never_calls_minimax(self) -> None:
+        code, out, err = self.invoke(VID, "--engine", "whisper-large-v3-q5_0", "--download-model",
+                                     "--format", "srt", "--score", "--threads", "4")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "1\n00:00:00,000 --> 00:00:05,000\nOkay, so Qwen models are here.\n")
+        whisper = self.tools.commands[-1]
+        self.assertEqual(whisper[whisper.index("-mc") + 1], "0")
+        self.assertEqual(whisper[whisper.index("-t") + 1], "4")
+        run = self.root / "runs" / VID
+        record = json.loads((run / "result.whisper-large-v3-q5_0.json").read_text())
+        self.assertEqual((record["engine"], record["model"], record["max_context"]),
+                         ("whisper.cpp", "large-v3-q5_0", 0))
+        self.assertEqual(record["wer_normalized"], 0.0)
+        self.assertFalse((run / "result.json").exists())
+        self.assertFalse((run / "minimax").exists())
+
+    def test_a_missing_whisper_cli_stops_before_any_download(self) -> None:
+        self.env.pop("KILIX_WHISPER_CLI")
+        self.env["PATH"] = self.tmp.name
+        code, out, err = self.invoke(VID, "--engine", "whisper-large-v3-q5_0", "--download-model")
+        self.assertEqual(code, cli.EXIT_FAILED)
+        self.assertIn("KILIX_WHISPER_CLI", err)
+        self.assertEqual((self.downloads, self.calls), ([], []))
+
+
+class GlossaryEndToEndTests(EndToEndTests):
+    def test_the_description_corrects_names_and_is_fetched_once(self) -> None:
+        self.write_key()
+        service = FakeService([(200, text_reply("Okay, so qwen3 models are here.", 5.0))])
+        code, out, err = self.invoke(VID, "--glossary-from-description", "--score", service=service)
+        self.assertEqual(code, 0, err)
+        self.assertIn("Qwen3 models", out)
+        self.assertIn("glossary at 0.9s: 'qwen3' -> 'Qwen3'", err)
+        run = self.root / "runs" / VID
+        self.assertEqual(stat.S_IMODE((run / "description.txt").stat().st_mode), 0o600)
+        record = json.loads((run / "result.json").read_text())
+        self.assertEqual(record["glossary_corrections"], [{"ms": 900, "from": "qwen3", "to": "Qwen3"}])
+        self.assertIn("wer_normalized_after_glossary", record)
+        described = len([c for c in self.calls if "--print" in c])
+        code, out, err = self.invoke(VID, "--glossary-from-description", service=FakeService([]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([c for c in self.calls if "--print" in c]), described)
+
+    def test_without_the_option_no_description_is_fetched(self) -> None:
+        self.write_key()
+        code, out, err = self.invoke(VID)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(any("--print" in c for c in self.calls))
 
 
 if __name__ == "__main__":

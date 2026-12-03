@@ -33,7 +33,8 @@ asset, built from the converter tools in this repository
   transcribes a YouTube video with the most accurate method measured on three
   reference videos: MiniMax `asr-1.0` for the words, timed from YouTube's
   automatic captions. Unlike the provider, it uploads audio to a hosted
-  service; see [docs/youtube.md](docs/youtube.md).
+  service, unless `--engine whisper-large-v3-q5_0` runs Whisper locally
+  (model downloaded on first use); see [docs/youtube.md](docs/youtube.md).
 
 ## Quick start
 

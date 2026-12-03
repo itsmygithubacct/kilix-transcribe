@@ -93,13 +93,87 @@ dropped after the first video. The bench measured MiniMax with
 finished command, run on the same three videos with `--score`, measured 0.59%,
 1.26% and 0.61%.
 
+## Local engine: Whisper large-v3 (q5_0)
+
+`--engine whisper-large-v3-q5_0` transcribes on this machine's CPU, so the
+audio never leaves it. The download from YouTube and the caption timing work
+as above, and no MiniMax key is needed.
+
+```sh
+KILIX_WHISPER_CLI=/path/to/whisper-cli \
+  kilix-transcribe-youtube zaLQ0AnY9dI --engine whisper-large-v3-q5_0 --download-model --format srt
+```
+
+- **The model is not shipped.** On first use the command shows the model's
+  source, size, SHA-256 and licence (MIT; OpenAI's Whisper weights converted
+  to ggml by the whisper.cpp project) and stops. `--download-model` accepts
+  the licence. The file is then downloaded from
+  `huggingface.co/ggerganov/whisper.cpp` at revision `5359861c`, checked
+  against its pinned size (1,081,140,203 bytes) and SHA-256 (`d75795ec...`),
+  and installed in `models/` in the private data directory with a receipt of
+  the acceptance. A download that does not match installs nothing. The file is
+  checked again before every run.
+- **`whisper-cli` is not shipped either.** Build it from whisper.cpp
+  `371b5a7561823ab2bb32142d2751e35e7534727b` (v1.9.3), the revision
+  `kilix-transcribe` pins, and name it with `KILIX_WHISPER_CLI` or put it on
+  `PATH`.
+- It always runs with `-mc 0`, which stops text context from carrying between
+  30-second windows. Without it, the model repeated one sentence 493 times
+  from 11:52 to the end of a 21-minute video, for 137% word errors.
+- `--threads N` (default 6). On a 16-thread CPU with 6 threads it took
+  1.27 times the audio's length.
+- The result is kept in `runs/<video-id>/local/` and recorded in
+  `result.whisper-large-v3-q5_0.json`, so it does not replace the MiniMax
+  record. A second run of the same video is free.
+
+Measured on one 20:47 video with an uploader transcript (`ZINu6a3kVnA`), with
+the same scorer as above:
+
+| Method | Normalized | Raw |
+|---|---|---|
+| MiniMax asr-1.0 | 3.46% | |
+| Whisper large-v3 q5_0, `-mc 0` | 3.71% (134 of 3,615) | 3.88% |
+| Whisper large-v3 full precision, `-mc 0` | 3.79% (137 of 3,612) | 3.99% |
+| Whisper large-v3 q5_0, without `-mc 0` | 137% | |
+
+Full precision was no more accurate on this video, and its model is three
+times the size, so q5_0 is the one offered. This is one video. MiniMax is
+still the default.
+
+## Name spellings from the description
+
+`--glossary-from-description` downloads the video's description (once; it is
+kept as `description.txt`) and corrects the transcript's spelling of names
+and terms the description spells, such as "Open BMB" to "OpenBMB" or
+"Balestrieri" to "Balestriero". It works with either engine. It is
+conservative by design. It corrects only:
+
+- the same letters in a different form, for terms with an inner capital or a
+  digit;
+- two words that join to such a term;
+- a capitalised word that is a close misspelling of a description term, when
+  the word does not start a sentence and is not in the description itself.
+
+Links, handles, hashtags, headings in Title Case and capitalised words at the
+start of a sentence are not taken as terms. Every correction is printed with
+its time and listed in the run record as `glossary_corrections`. With
+`--score`, the engine's own words are scored as before, and the corrected text
+is scored separately as `wer_normalized_after_glossary`.
+
+On the cached transcripts of eight videos, the corrections agreed with those
+made earlier by hand where hand corrections exist (17 of 17 on `oaIgPi4OLcU`,
+plus every `OpenCode` and `LoRA` on `4nnFw0TPDKM`). Two names that the
+uploader's own transcript of `ZINu6a3kVnA` confirms were also corrected. No
+correction was wrong on those three. Those videos were also used to tune the
+rules, so this is not a held-out measurement.
+
 ## Limits
 
 - English only. Other languages would need their own reference videos before
   this method is trusted for them.
-- The words come from a hosted service: the audio of each video is uploaded to
-  MiniMax. Use the local `kilix-transcribe` engines for audio that must not
-  leave the machine.
+- With the default engine, the words come from a hosted service: the audio of
+  each video is uploaded to MiniMax. Use `--engine whisper-large-v3-q5_0` for
+  audio that must not leave the machine.
 - Word times are YouTube's, so they are as good as YouTube's automatic track;
   a word the two transcripts disagree on is placed between its neighbours.
 
@@ -108,8 +182,8 @@ finished command, run on the same three videos with `--score`, measured 0.59%,
 | Status | Meaning |
 |---|---|
 | 0 | transcript written |
-| 1 | download, ffmpeg or MiniMax failure after retries |
-| 2 | bad video id, or the key or data directory is missing or too open |
+| 1 | download, ffmpeg, whisper-cli or MiniMax failure after retries, or a model that does not match its pin |
+| 2 | bad video id, the key or data directory is missing or too open, or the local model's licence is not yet accepted |
 | 69 | MiniMax refused the request (plan, balance or key); finished pieces are kept |
 
 With automatic captions, a warning on stderr identifies piece joins where
